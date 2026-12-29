@@ -24,8 +24,7 @@
     })(),
     portFound: true,
     portIsScroller: scroller,
-    followingTail: port.hasAttribute('data-chat-following-tail'),
-    followOwned: port.hasAttribute('data-follow-owned'),
+    followingTail: port.querySelector('[data-chat-following-tail]') !== null,
     flowFound: flow !== null,
     responseRows: rows.length,
     lastRow: last

@@ -24,7 +24,7 @@ It depends on no other plugin. **It scrolls when it should, and stops when it sh
 2. Enter the plugin address and confirm:
 
    ```text
-   git+https://github.com/BitStandByYou/dsh-follow-until-screen.git#v0.2.0
+   git+https://github.com/BitStandByYou/dsh-follow-until-screen.git#v0.2.1
    ```
 
 3. After enabling the plugin, you **must refresh the Web UI** (or restart DSH) to load the client script.

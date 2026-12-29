@@ -1,11 +1,15 @@
 /**
  * Stop tail-following once the current turn's final answer fills one screen.
  *
- * Both the Harness ChatView and dsh-smooth-stream treat a wheel intent with a
- * negative deltaY on the conversation scroller as "the reader took over".
- * When the answer row's top reaches the top of the scrollport, this plugin
- * dispatches one such intent, so both layers release the bottom pin. It reads
- * only Harness conversation markers, never another plugin's internal state.
+ * The Harness Chat view keeps the conversation scroller pinned to the floor
+ * while a reply grows: every content resize re-issues the bottom jump, and it
+ * only lets go once a later sample finds the reader away from that floor. A
+ * single wheel intent is therefore not a stable landing by itself, because the
+ * next bottom jump cancels it. This plugin owns the landing instead: when the
+ * answer row reaches the top margin it dispatches one wheel intent (which
+ * cancels a running animated bottom jump) and then holds the answer's first line
+ * at a fixed distance below the top edge, re-applying that anchor every frame
+ * until the Harness has released its follow. Reader input ends the hold.
  *
  * The same rule is re-applied when a Session that was left while still
  * tail-following is shown again. The Harness has no saved reading position for
@@ -26,27 +30,29 @@ window.__ModuleLoader__.load({
     const ASSISTANT_SELECTOR = '[data-chat-flow-kind="assistant-step"]'
     const RUNNING_SELECTOR = '[data-chat-running]'
     const FOLLOW_ATTR = 'data-chat-following-tail'
-    const FOLLOW_OWNED_ATTR = 'data-follow-owned'
     const TURN_ATTR = 'data-chat-turn'
-    /** About one line: release before the first line is clipped by the top edge. */
+    /** The answer's first line rests this far below the scrollport's top edge. */
     const TOP_MARGIN_PX = 24
+    /** The Harness treats the last 25px above the floor as still at the bottom. */
+    const BOTTOM_BAND_PX = 25
+    /** Keep the anchor clear of that band so the Harness can release follow. */
+    const BOTTOM_CLEARANCE_PX = BOTTOM_BAND_PX + 16
     /** Keep frame timing while a reply is still growing after the turn closes. */
     const GROWTH_WINDOW_MS = 2000
     const IDLE_POLL_MS = 400
+    /** A wheel intent with a negative deltaY cancels an in-flight bottom jump. */
     const RELEASE_DELTA_Y = -120
-    /**
-     * The Harness releases follow only from a real scroll displacement beyond
-     * its 25px bottom band. When dsh-smooth-stream owns the scroll it already
-     * lands at 26px past that band on release, so the wheel intent is enough.
-     * Only when the Harness itself follows do we add the displacement.
-     */
-    const RELEASE_SCROLL_UP_PX = 32
-    /** How long a returned view may keep asking for its answer top. */
+    /** How long a returned view may ask for its answer top. */
     const ARRIVAL_WINDOW_MS = 6000
     /** How long to keep re-applying the top after the Harness repairs its floor. */
     const ARRIVAL_CONFIRM_MS = 1500
+    /** Undisturbed frames that end a hold once follow is released. */
+    const SETTLE_FRAMES = 2
+    /** Safety valve: never keep holding the scroll longer than this. */
+    const HOLD_MAX_MS = 5 * 60 * 1000
     /** Reader input that means the person is choosing a position themselves. */
     const INTENT_TYPES = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+    const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
 
     function install() {
       if (typeof window === 'undefined' || typeof document === 'undefined') return () => {}
@@ -60,6 +66,8 @@ window.__ModuleLoader__.load({
       const visiblePorts = new WeakMap()
       /** Chat flow element last seen in each resident scrollport. */
       const flows = new WeakMap()
+      /** The anchored answer top currently held in a resident scrollport. */
+      const holds = new WeakMap()
       let handle = 0
       let handleIsFrame = false
       let disposed = false
@@ -100,9 +108,16 @@ window.__ModuleLoader__.load({
         return port.querySelector(`[${FOLLOW_ATTR}]`) !== null
       }
 
-      /** Whether any owner currently writes the scroll position. */
-      function followsTail(port) {
-        return followingTail(port) || port.hasAttribute(FOLLOW_OWNED_ATTR)
+      /**
+       * Whether a visible Turn is running. Since 0.4 the status also stays
+       * mounted, marked data-holding, while the closed Turn's actions replace it.
+       */
+      function runningNow() {
+        for (const node of document.querySelectorAll(RUNNING_SELECTOR)) {
+          if (node.hasAttribute('data-holding')) continue
+          if (node.getClientRects().length > 0) return true
+        }
+        return false
       }
 
       /**
@@ -140,30 +155,71 @@ window.__ModuleLoader__.load({
         return true
       }
 
-      function release(port) {
-        // A smooth-stream follower owns the port while it carries this marker.
-        // Its release path lands beyond the Harness follow band by itself, so
-        // adding our own displacement there would push the answer down twice.
-        const smoothOwnsScroll = port.hasAttribute(FOLLOW_OWNED_ATTR)
-        if (!dispatchReaderIntent(port)) return false
-        if (!smoothOwnsScroll && followingTail(port)) {
-          port.scrollTop = Math.max(0, port.scrollTop - RELEASE_SCROLL_UP_PX)
+      /**
+       * Write a scroll position without letting a CSS scroll animation take
+       * over; the Harness lands its own jumps the same way.
+       */
+      function moveTo(port, top) {
+        if (Math.abs(port.scrollTop - top) <= 0.5) return false
+        if (typeof port.scrollTo === 'function') {
+          try {
+            port.scrollTo({ top, behavior: 'instant' })
+            return true
+          } catch {
+            // Older scrollTo implementations reject the options object.
+          }
         }
+        port.scrollTop = top
         return true
       }
 
-      /**
-       * Land the visible part of the answer on its first line: the answer top
-       * sits about one line below the scrollport's top edge, matching where
-       * streaming releases the reader mid-reply.
-       */
-      function alignToAnswerTop(port, portRect, rect) {
+      /** The scroll position that puts the answer's first line at the anchor. */
+      function anchorTop(port, row) {
+        const rect = row.getBoundingClientRect()
+        const portRect = port.getBoundingClientRect()
         const max = Math.max(0, port.scrollHeight - port.clientHeight)
-        const target = Math.max(0, Math.min(max, port.scrollTop + rect.top - portRect.top - TOP_MARGIN_PX))
-        // Release follow first: a native follow animation would otherwise
-        // overwrite the landing, and smooth-stream must stop writing the floor.
-        dispatchReaderIntent(port)
-        if (Math.abs(target - port.scrollTop) > 0.5) port.scrollTop = target
+        const limit = Math.max(0, max - BOTTOM_CLEARANCE_PX)
+        const wanted = port.scrollTop + (rect.top - portRect.top) - TOP_MARGIN_PX
+        return Math.max(0, Math.min(limit, wanted))
+      }
+
+      /** Put the answer's first line back on the anchor. */
+      function holdAnchor(port, row) {
+        moveTo(port, anchorTop(port, row))
+      }
+
+      /** Hold the anchor until the Harness lets go of its floor. */
+      function startHold(port, row) {
+        const hold = holds.get(port)
+        if (hold !== undefined && hold.row === row) {
+          holdAnchor(port, row)
+          return hold
+        }
+        const next = { row, at: now(), still: 0 }
+        holds.set(port, next)
+        holdAnchor(port, row)
+        return next
+      }
+
+      function stopHold(port) {
+        holds.delete(port)
+      }
+
+      /** @returns whether this port still needs frame-level timing. */
+      function checkHold(port, row) {
+        const hold = holds.get(port)
+        if (hold === undefined) return false
+        if (hold.row !== row || !visible(row) || now() - hold.at > HOLD_MAX_MS) {
+          stopHold(port)
+          return false
+        }
+        if (moveTo(port, anchorTop(port, row))) hold.still = 0
+        else hold.still += 1
+        if (!followingTail(port) && hold.still >= SETTLE_FRAMES) {
+          stopHold(port)
+          return false
+        }
+        return true
       }
 
       /** Remember whether this Session was still following when it was last shown. */
@@ -172,7 +228,7 @@ window.__ModuleLoader__.load({
         if (root === null) return
         const sessionId = root.getAttribute('data-conversation-session')
         if (sessionId === null) return
-        departures.set(sessionId, { following: followsTail(port) })
+        departures.set(sessionId, { following: followingTail(port) })
       }
 
       /**
@@ -185,6 +241,7 @@ window.__ModuleLoader__.load({
         const wasVisible = visiblePorts.get(port)
         const previousFlow = flows.get(port)
         const remounted = shownNow && flow !== null && flow !== previousFlow
+        if (remounted) stopHold(port)
         if (shownNow && (remounted || wasVisible !== true)) {
           const root = port.closest(SESSION_SELECTOR)
           const sessionId = root === null ? null : root.getAttribute('data-conversation-session')
@@ -202,10 +259,10 @@ window.__ModuleLoader__.load({
       }
 
       /** Re-apply the answer top while a returned view still sits on the floor. */
-      function checkArrival(port, turn, rect, portRect) {
+      function checkArrival(port, turn, row, rect, portRect) {
         const arrival = arrivals.get(port)
         if (arrival === undefined || arrival.done || !arrival.armed) return false
-        if (!followsTail(port) || now() - arrival.at > ARRIVAL_WINDOW_MS) {
+        if (!followingTail(port) || now() - arrival.at > ARRIVAL_WINDOW_MS) {
           arrival.done = true
           return false
         }
@@ -214,14 +271,15 @@ window.__ModuleLoader__.load({
             arrival.done = true
             return false
           }
+          return false
         }
-        if (rect.top < portRect.top - 0.5) {
-          arrival.turn = turn
-          arrival.alignedAt = now()
-          alignToAnswerTop(port, portRect, rect)
-          return true
-        }
-        return arrival.alignedAt !== 0
+        if (rect.top >= portRect.top - 0.5) return false
+        dispatchReaderIntent(port)
+        released.add(row)
+        arrival.turn = turn
+        arrival.alignedAt = now()
+        startHold(port, row)
+        return true
       }
 
       /** @returns whether this port still needs frame-level timing. */
@@ -233,11 +291,13 @@ window.__ModuleLoader__.load({
         const row = answerRow(flow, turn)
         if (row === null) return false
 
+        if (checkHold(port, row)) return true
+
         const rect = row.getBoundingClientRect()
         const portRect = port.getBoundingClientRect()
-        if (checkArrival(port, turn, rect, portRect)) return true
+        if (checkArrival(port, turn, row, rect, portRect)) return true
 
-        // A returned view keeps its answer already released for later growth.
+        // A released answer keeps its landing; later growth only scrolls down.
         if (released.has(row)) return false
 
         const filled = rect.top <= portRect.top + TOP_MARGIN_PX
@@ -260,30 +320,43 @@ window.__ModuleLoader__.load({
           return false
         }
         if (!filled) return true
-        if (!release(port)) return false
         released.add(row)
-        return false
+        // No follow, no landing: the reader already owns the position.
+        if (!followingTail(port)) return false
+        dispatchReaderIntent(port)
+        startHold(port, row)
+        return true
       }
 
       /** Reader input means the person picked a position; stop re-applying ours. */
-      function cancelArrival(event) {
+      function readerTookOver(event) {
         if (event.isTrusted !== true) return
         const target = event.target
         if (target === null || target === undefined || typeof target.closest !== 'function') return
+        // Typing in the composer is not a scroll intent; the Harness ignores
+        // those events too, so a reply keeps its landing while the next prompt
+        // is written.
+        if ((event.type === 'keydown' || event.type === 'pointerdown')
+          && target.closest('[data-composer-seat]') !== null) return
+        if (event.type === 'keydown' && !SCROLL_KEYS.has(event.key)) return
         const port = target.closest(PORT_SELECTOR)
         if (port === null) return
         const arrival = arrivals.get(port)
         if (arrival !== undefined) arrival.done = true
+        stopHold(port)
       }
 
       function scan() {
-        const running = document.querySelector(RUNNING_SELECTOR) !== null
+        const running = runningNow()
         let wanted = false
         for (const port of document.querySelectorAll(PORT_SELECTOR)) {
           const shownNow = shown(port)
           const flow = shownNow ? port.querySelector(FLOW_SELECTOR) : null
           noteMount(port, shownNow, flow)
-          if (!shownNow) continue
+          if (!shownNow) {
+            stopHold(port)
+            continue
+          }
           if (checkPort(port, running)) wanted = true
           rememberDeparture(port)
         }
@@ -314,7 +387,7 @@ window.__ModuleLoader__.load({
       }
 
       for (const type of INTENT_TYPES) {
-        document.addEventListener(type, cancelArrival, { capture: true, passive: true })
+        document.addEventListener(type, readerTookOver, { capture: true, passive: true })
       }
 
       schedule(true)
@@ -322,7 +395,7 @@ window.__ModuleLoader__.load({
         disposed = true
         cancel()
         for (const type of INTENT_TYPES) {
-          document.removeEventListener(type, cancelArrival, { capture: true })
+          document.removeEventListener(type, readerTookOver, { capture: true })
         }
       }
     }

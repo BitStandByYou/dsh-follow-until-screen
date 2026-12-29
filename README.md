@@ -24,7 +24,7 @@ DSH 默认会自动滚到底部：长回答出现时，页面总是跟着往下�
 2. 输入插件地址并确认：
 
    ```text
-   git+https://github.com/BitStandByYou/dsh-follow-until-screen.git#v0.2.0
+   git+https://github.com/BitStandByYou/dsh-follow-until-screen.git#v0.2.1
    ```
 
 3. 启用插件后，**必须刷新 Web 界面**（或重启 DSH）以加载客户端脚本。

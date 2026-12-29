@@ -1,6 +1,6 @@
 {
   "name": "dsh-follow-until-screen",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Stop tail-following once a streamed reply fills one screen.",
   "license": "MIT",
@@ -21,7 +21,7 @@
     "test": "node test/smoke.mjs"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": "^0.4.0-rc.1"
   },
   "exports": {
     ".": "./index.js",

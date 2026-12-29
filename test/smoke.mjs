@@ -2,7 +2,9 @@
  * Headless smoke test for the follow-until-screen decision logic.
  *
  * It mocks only the DOM surface the client module touches, drives the
- * scheduler frame by frame, and asserts the release points. Run with:
+ * scheduler frame by frame, and asserts the landing the plugin holds. The mock
+ * links an answer row's screen position to its scrollport, so a Harness bottom
+ * jump really moves the row. Run with:
  *   node test/smoke.mjs
  */
 import assert from 'node:assert/strict'
@@ -14,20 +16,27 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const clientPath = path.resolve(here, '..', 'client.js')
 
 class FakeElement {
-  constructor(attributes = {}) {
+  constructor(attributes = {}, scroller = null) {
     this.attributes = { ...attributes }
     this.children = []
     this.parent = null
     this.hidden = false
-    this.rect = { top: 0, height: 0 }
+    this.scroller = scroller
+    this.rectTop = 0
+    this.docTop = 0
+    this.height = 0
     this.scrollTop = 0
     this.scrollHeight = 0
     this.clientHeight = 0
     this.events = []
+    this.scrollCalls = []
   }
 
   append(child) {
     child.parent = this
+    if (child.scroller === null) {
+      child.scroller = this.scroller ?? (this.matches('[data-conversation-scroll]') ? this : null)
+    }
     this.children.push(child)
     return child
   }
@@ -53,7 +62,15 @@ class FakeElement {
   }
 
   getBoundingClientRect() {
-    return { ...this.rect }
+    if (this.scroller !== null && this.scroller !== this) {
+      return { top: this.docTop - this.scroller.scrollTop + this.scroller.rectTop, height: this.height }
+    }
+    return { top: this.rectTop, height: this.height }
+  }
+
+  scrollTo(options) {
+    this.scrollCalls.push(options.top)
+    this.scrollTop = options.top
   }
 
   dispatchEvent(event) {
@@ -98,8 +115,6 @@ class FakeElement {
 }
 
 // --- clock -----------------------------------------------------------------
-// Frame time advances by hand so the growth window is deterministic and a
-// first visit can be placed safely after page-load grace.
 let clock = 0
 globalThis.performance = { now: () => clock }
 
@@ -153,11 +168,10 @@ globalThis.document = {
   },
 }
 
-/** Deliver a reader intent the way a real wheel event reaches the page. */
-function readerIntent(target) {
-  for (const listener of documentListeners.get('wheel') ?? []) {
-    listener({ type: 'wheel', isTrusted: true, target })
-  }
+/** Deliver a reader intent the way a real user event reaches the page. */
+function readerIntent(target, overrides = {}) {
+  const event = { type: 'wheel', isTrusted: true, target, ...overrides }
+  for (const listener of documentListeners.get(event.type) ?? []) listener(event)
 }
 
 globalThis.WheelEvent = class WheelEvent {
@@ -171,12 +185,20 @@ globalThis.WheelEvent = class WheelEvent {
 function mountConversation(parent = documentRoot, sessionId = 'session-main') {
   const root = parent.append(new FakeElement({ 'data-conversation-session': sessionId }))
   const port = root.append(new FakeElement({ 'data-conversation-scroll': '' }))
-  port.rect = { top: 0, height: 800 }
-  port.scrollTop = 1000
-  port.scrollHeight = 1800
+  port.rectTop = 0
+  port.height = 800
   port.clientHeight = 800
   const flow = port.append(new FakeElement({ 'data-chat-flow': '' }))
   return { root, port, flow }
+}
+
+function markFollowing(port) {
+  return port.append(new FakeElement({ 'data-chat-following-tail': '' }))
+}
+
+function unmarkFollowing(port) {
+  const mark = port.querySelector('[data-chat-following-tail]')
+  if (mark !== null) port.remove(mark)
 }
 
 function addUserRow(flow, turn) {
@@ -186,28 +208,48 @@ function addUserRow(flow, turn) {
   }))
 }
 
-function addResponseRow(flow, turn, top, height) {
+function addResponseRow(flow, port, turn, docTop, height) {
   const row = flow.append(new FakeElement({
     'data-chat-flow-kind': 'assistant-step',
     'data-chat-group-part': 'response',
     'data-chat-turn': String(turn),
   }))
-  row.rect = { top, height }
+  row.docTop = docTop
+  row.height = height
+  row.scroller = port
   return row
 }
 
-function addReasoningRow(flow, turn) {
+function addReasoningRow(flow, port, turn, docTop, height) {
   const row = flow.append(new FakeElement({
     'data-chat-flow-kind': 'assistant-step',
     'data-chat-group-part': 'reasoning',
     'data-chat-turn': String(turn),
   }))
+  row.docTop = docTop
+  row.height = height
+  row.scroller = port
   row.append(new FakeElement({ 'data-variant': 'think' }))
   return row
 }
 
 function addRunning(flow) {
   return flow.append(new FakeElement({ 'data-chat-running': '' }))
+}
+
+/** Grow the answer and link the scrollport's content height to it. */
+function setAnswer(port, row, height) {
+  row.height = height
+  port.scrollHeight = row.docTop + height + 16
+}
+
+/** What the Harness bottom jump does on every content resize. */
+function followFloor(port) {
+  port.scrollTop = Math.max(0, port.scrollHeight - port.clientHeight)
+}
+
+function screenTop(port, row) {
+  return row.getBoundingClientRect().top
 }
 
 function flushFrame() {
@@ -238,6 +280,10 @@ function flushTick() {
   return true
 }
 
+function leave(root) {
+  documentRoot.remove(root)
+}
+
 await import(pathToFileURL(clientPath).href)
 assert.ok(loaded !== null, 'client module registered with the loader')
 
@@ -250,57 +296,88 @@ const context = {
 }
 loaded.apply(context)
 
-const { port, flow } = mountConversation()
-// dsh-smooth-stream owns the scrollport while it writes; its own release path
-// lands past the Harness band, so the plugin must not add a second nudge.
-port.attributes['data-follow-owned'] = 'active'
-// The Harness reports tail-following on the Chat root while it owns the
-// bottom band; the plugin only adds the real scroll nudge in that state.
-const baseFollow = port.append(new FakeElement({ 'data-chat-following-tail': '' }))
+const { root: mainRoot, port, flow } = mountConversation()
+markFollowing(port)
+addRunning(flow)
 
 // Turn 1: the answer starts below the fold and grows past one screen.
-const turnOneRunning = addRunning(flow)
 addUserRow(flow, 1)
-const firstAnswer = addResponseRow(flow, 1, 500, 100)
-for (const top of [400, 300, 200, 100, 40, 20]) {
-  firstAnswer.rect.top = top
+const firstAnswer = addResponseRow(flow, port, 1, 3000, 100)
+followFloor(port)
+for (const height of [300, 500, 700]) {
+  setAnswer(port, firstAnswer, height)
+  followFloor(port)
   assert.equal(flushFrame(), true, 'the follower keeps a frame scheduled while the answer streams')
+  assert.equal(port.events.length, 0, 'the answer is not released before it fills the screen')
 }
-assert.equal(port.events.length, 1, 'one wheel intent is dispatched when the answer fills one screen')
-assert.equal(port.events[0].type, 'wheel')
-assert.ok(port.events[0].deltaY < 0)
-assert.equal(port.scrollTop, 1000, 'smooth-stream releases without an extra scroll nudge')
-
-firstAnswer.rect.top = 0
+assert.equal(screenTop(port, firstAnswer), 84, 'the answer top is still below the top edge')
+setAnswer(port, firstAnswer, 900)
+followFloor(port)
+assert.equal(screenTop(port, firstAnswer), -116, 'a growth frame overruns the top edge')
 flushFrame()
+assert.equal(port.events.length, 1, 'one wheel intent releases tail-following')
+assert.equal(screenTop(port, firstAnswer), 24, 'the answer first line lands at the fixed anchor')
+assert.equal(port.scrollTop, 2976, 'the landing is independent of the overrun')
+
+// The Harness keeps jumping to the floor while the reply grows. The plugin
+// must return to the same anchor after every such jump.
+for (const height of [1100, 1300]) {
+  setAnswer(port, firstAnswer, height)
+  followFloor(port)
+  assert.ok(screenTop(port, firstAnswer) < -100, 'the Harness jumped to the floor')
+  flushFrame()
+  assert.equal(screenTop(port, firstAnswer), 24, 'the anchor survives a Harness bottom jump')
+}
+
+// A long stream keeps the same anchor while the Harness keeps jumping back.
+for (let index = 0; index < 20; index += 1) {
+  setAnswer(port, firstAnswer, 1300 + index * 40)
+  followFloor(port)
+  flushFrame()
+  assert.equal(screenTop(port, firstAnswer), 24, 'a long stream keeps the same anchor')
+}
 assert.equal(port.events.length, 1, 'the same answer row is released only once')
 
-// Turn 2: a new turn re-arms and releases at the same threshold.
+// Once the Harness releases follow, the landing is final and is left alone.
+unmarkFollowing(port)
+flushFrame()
+flushFrame()
+assert.equal(port.scrollTop, 2976, 'the landing stays after the Harness releases follow')
+port.scrollTop = 2500
+flushFrame()
+assert.equal(port.scrollTop, 2500, 'a settled landing is not re-applied')
+assert.equal(port.events.length, 1)
+
+// Turn 2: a new turn re-arms and releases at the same anchor.
+markFollowing(port)
 addUserRow(flow, 2)
-const secondAnswer = addResponseRow(flow, 2, 500, 100)
-for (const top of [300, 100, 20]) {
-  secondAnswer.rect.top = top
+const secondAnswer = addResponseRow(flow, port, 2, 5000, 100)
+for (const height of [300, 500, 700]) {
+  setAnswer(port, secondAnswer, height)
+  followFloor(port)
   flushFrame()
 }
+assert.equal(port.events.length, 1)
+setAnswer(port, secondAnswer, 900)
+followFloor(port)
+flushFrame()
 assert.equal(port.events.length, 2, 'a later turn releases again')
-assert.equal(port.scrollTop, 1000, 'the host nudge stays with smooth-stream while it owns the port')
+assert.equal(screenTop(port, secondAnswer), 24, 'the later turn lands at the same anchor')
 
 // Turn 3: a short answer never reaches the threshold.
-flow.remove(turnOneRunning)
 addUserRow(flow, 3)
-const shortAnswer = addResponseRow(flow, 3, 300, 60)
+const shortAnswer = addResponseRow(flow, port, 3, 6000, 60)
 for (let index = 0; index < 3; index += 1) {
-  shortAnswer.rect.top = 300
+  followFloor(port)
   flushFrame()
 }
 assert.equal(port.events.length, 2, 'a short answer is not released')
 
 // Turn 4: only a reasoning row exists; it must never count as the answer.
-addRunning(flow)
 addUserRow(flow, 4)
-const reasoning = addReasoningRow(flow, 4)
+addReasoningRow(flow, port, 4, 7000, 100)
 for (let index = 0; index < 3; index += 1) {
-  reasoning.rect.top = 10
+  followFloor(port)
   flushFrame()
 }
 assert.equal(port.events.length, 2, 'a reasoning row does not trigger the release')
@@ -309,34 +386,66 @@ assert.equal(port.events.length, 2, 'a reasoning row does not trigger the releas
 // answer row has not mounted yet. The old row must not be re-released.
 addUserRow(flow, 5)
 for (let index = 0; index < 2; index += 1) {
-  shortAnswer.rect.top = 10
+  followFloor(port)
   flushFrame()
 }
 assert.equal(port.events.length, 2, 'the previous turn answer is not used for a new turn')
 
-// Turn 6: neither owner follows. The wheel is still harmless.
-port.remove(baseFollow)
-delete port.attributes['data-follow-owned']
+// Turn 6: the reader owns the scroll. The answer must not be repositioned.
+unmarkFollowing(port)
 addUserRow(flow, 6)
-const thirdAnswer = addResponseRow(flow, 6, 500, 100)
-for (const top of [300, 100, 20]) {
-  thirdAnswer.rect.top = top
+const thirdAnswer = addResponseRow(flow, port, 6, 8000, 100)
+for (const height of [300, 500, 700]) {
+  setAnswer(port, thirdAnswer, height)
+  followFloor(port)
   flushFrame()
 }
-assert.equal(port.events.length, 3, 'the wheel is dispatched even when no owner follows')
-assert.equal(port.scrollTop, 1000, 'no scroll nudge without Harness tail-following')
+setAnswer(port, thirdAnswer, 900)
+followFloor(port)
+const readerFloor = port.scrollTop
+flushFrame()
+assert.equal(port.events.length, 2, 'no release when no follow owns the scroll')
+assert.equal(port.scrollTop, readerFloor, 'the reader position is left alone')
 
-// Turn 7: the Harness owns the scroll (smooth-stream is off). The wheel alone
-// only stops its native animation, so a real displacement must release it.
-port.append(new FakeElement({ 'data-chat-following-tail': '' }))
+// Turn 7: a reply that barely fills one screen is clamped above the Harness
+// floor band instead of landing arbitrarily close to the bottom.
+markFollowing(port)
 addUserRow(flow, 7)
-const fourthAnswer = addResponseRow(flow, 7, 500, 100)
-for (const top of [300, 100, 20]) {
-  fourthAnswer.rect.top = top
+const tightAnswer = addResponseRow(flow, port, 7, 10000, 770)
+setAnswer(port, tightAnswer, 770)
+followFloor(port)
+assert.equal(screenTop(port, tightAnswer), 14, 'the tight reply overruns the top edge in one frame')
+flushFrame()
+assert.equal(port.events.length, 3, 'the tight reply releases too')
+assert.equal(screenTop(port, tightAnswer), 55, 'the landing stays clear of the Harness floor band')
+unmarkFollowing(port)
+flushFrame()
+flushFrame()
+assert.equal(port.scrollTop, 9945, 'the tight landing stays after release')
+
+// Turn 8: composer typing keeps the landing, a scroll key ends it.
+markFollowing(port)
+addUserRow(flow, 8)
+const heldAnswer = addResponseRow(flow, port, 8, 12000, 100)
+const composerSeat = port.append(new FakeElement({ 'data-composer-seat': '' }))
+for (const height of [300, 500, 700]) {
+  setAnswer(port, heldAnswer, height)
+  followFloor(port)
   flushFrame()
 }
-assert.equal(port.events.length, 4, 'the wheel is dispatched when the Harness follows')
-assert.equal(port.scrollTop, 968, 'the Harness is nudged out of its follow band by real displacement')
+setAnswer(port, heldAnswer, 900)
+followFloor(port)
+flushFrame()
+assert.equal(port.events.length, 4)
+assert.equal(screenTop(port, heldAnswer), 24)
+readerIntent(composerSeat, { type: 'keydown', key: 'a' })
+followFloor(port)
+flushFrame()
+assert.equal(screenTop(port, heldAnswer), 24, 'composer typing keeps the anchor held')
+readerIntent(heldAnswer, { type: 'keydown', key: 'ArrowUp' })
+followFloor(port)
+flushFrame()
+assert.equal(screenTop(port, heldAnswer), -116, 'a scroll key ends the hold')
 
 // --- returning to a Session that was left while tail-following --------------
 // Move past the page-load grace so a freshly tracked row only counts as active
@@ -346,21 +455,31 @@ clock = 20000
 function mountReturned(sessionId, answerTop, height = 3000) {
   const mounted = mountConversation(documentRoot, sessionId)
   const { port, flow: answerFlow } = mounted
-  port.scrollHeight = 3000
-  port.clientHeight = 800
   port.scrollTop = 2200
-  port.append(new FakeElement({ 'data-chat-following-tail': '' }))
+  port.scrollHeight = port.clientHeight + port.scrollTop
+  markFollowing(port)
   addUserRow(answerFlow, 1)
-  const answer = addResponseRow(answerFlow, 1, answerTop, height)
+  const answer = addResponseRow(answerFlow, port, 1, port.scrollTop + answerTop, height)
   return { ...mounted, answer }
 }
 
-function leave(container) {
-  documentRoot.remove(container.root)
-}
-
 // Finish with the first conversation so only the return scenarios remain.
-leave({ root: port.closest('[data-conversation-session]') })
+leave(mainRoot)
+
+// Turn statuses that hold the slot after a closed Turn are not running.
+const holdingMount = mountConversation(documentRoot, 'session-holding')
+markFollowing(holdingMount.port)
+holdingMount.flow.append(new FakeElement({ 'data-chat-running': '', 'data-holding': '' }))
+addUserRow(holdingMount.flow, 1)
+const holdingAnswer = addResponseRow(
+  holdingMount.flow, holdingMount.port, 1, 4000, 900,
+)
+setAnswer(holdingMount.port, holdingAnswer, 900)
+followFloor(holdingMount.port)
+flushTick()
+assert.equal(holdingAnswer.getBoundingClientRect().top, -116, 'the holding status leaves the floor pin alone')
+assert.equal(holdingMount.port.events.length, 0, 'a holding status does not release the reply')
+leave(holdingMount.root)
 
 // A Session opened for the first time in this page lifetime keeps the floor;
 // only a real return re-applies the one-screen rule.
@@ -368,7 +487,7 @@ const firstVisit = mountReturned('session-returned', -1600)
 flushTick()
 assert.equal(firstVisit.port.events.length, 0, 'a first visit keeps the Harness floor')
 assert.equal(firstVisit.port.scrollTop, 2200, 'a first visit is not repositioned')
-leave(firstVisit)
+leave(firstVisit.root)
 
 const returned = mountReturned('session-returned', -1600)
 flushTick()
@@ -378,46 +497,45 @@ assert.ok(returned.port.events[0].deltaY < 0)
 assert.equal(returned.port.scrollTop, 2200 - 1600 - 24, 'the answer first line lands at the top edge')
 
 // The Harness may land on the floor again before its sampling releases follow.
-returned.answer.rect.top = -1600
 returned.port.scrollTop = 2200
 flushTick()
-assert.equal(returned.port.events.length, 2, 'a repaired floor is released again')
+assert.equal(returned.port.events.length, 1, 'a repaired floor is re-anchored without another wheel')
 assert.equal(returned.port.scrollTop, 2200 - 1600 - 24, 'the answer first line is re-aligned')
 
 // After the release, a deliberate return to the bottom must be left alone.
-returned.port.remove(returned.port.querySelector('[data-chat-following-tail]'))
+unmarkFollowing(returned.port)
 flushTick()
-returned.port.append(new FakeElement({ 'data-chat-following-tail': '' }))
-returned.answer.rect.top = -1600
+flushTick()
 returned.port.scrollTop = 2200
 flushTick()
-assert.equal(returned.port.events.length, 2, 'an explicit return to the bottom is not overridden')
-leave(returned)
+assert.equal(returned.port.events.length, 1, 'an explicit return to the bottom is not overridden')
+assert.equal(returned.port.scrollTop, 2200, 'an explicit return to the bottom is kept')
+leave(returned.root)
 
 // A reader interaction during the return window cancels the reposition.
 const intentVisit = mountReturned('session-intent', 300)
 flushTick()
-leave(intentVisit)
+leave(intentVisit.root)
 const intentBack = mountReturned('session-intent', 300)
 flushTick()
 readerIntent(intentBack.answer)
-intentBack.answer.rect.top = -1600
 intentBack.port.scrollTop = 2200
+intentBack.answer.docTop = intentBack.port.scrollTop - 1600
 flushTick()
 assert.equal(intentBack.port.events.length, 0, 'reader input cancels the pending reposition')
 assert.equal(intentBack.port.scrollTop, 2200, 'reader input keeps the reader position')
-leave(intentBack)
+leave(intentBack.root)
 
 // A Session left with a saved reading position keeps the Harness restoration.
 const reading = mountReturned('session-reading', -1600)
-reading.port.remove(reading.port.querySelector('[data-chat-following-tail]'))
+unmarkFollowing(reading.port)
 flushTick()
-leave(reading)
+leave(reading.root)
 const readingBack = mountReturned('session-reading', -1600)
 flushTick()
 assert.equal(readingBack.port.events.length, 0, 'a Session left while reading is not repositioned')
 assert.equal(readingBack.port.scrollTop, 2200, 'a restored reading position is kept')
-leave(readingBack)
+leave(readingBack.root)
 
 // The conversation scrollport is resident; switching Sessions replaces the
 // Chat flow inside it, so a fresh flow counts as a return too.
@@ -426,12 +544,12 @@ flushTick()
 resident.port.remove(resident.flow)
 const replacedFlow = resident.port.append(new FakeElement({ 'data-chat-flow': '' }))
 addUserRow(replacedFlow, 1)
-addResponseRow(replacedFlow, 1, -1600, 3000)
+addResponseRow(replacedFlow, resident.port, 1, 2200 - 1600, 3000)
 resident.port.scrollTop = 2200
 flushTick()
 assert.equal(resident.port.events.length, 1, 'a replaced Chat flow counts as a return')
 assert.equal(resident.port.scrollTop, 2200 - 1600 - 24, 'the replaced flow is aligned to its answer top')
-leave(resident)
+leave(resident.root)
 
 for (const cleanup of cleanups) cleanup()
 flushTimers()
